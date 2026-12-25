@@ -164,6 +164,56 @@ class SyncPersonTest(unittest.TestCase):
         # Back to normal: only the refetch window.
         self.assertEqual(hrv_days("2026-01-27", "2026-01-27"), days("2026-01-21", "2026-01-27"))
 
+    def setup_person(self, datasets, start_date=None, name="anna"):
+        person = self.tmp / name
+        person.mkdir(exist_ok=True)
+        sync.prepare(person)
+        (person / "api_key.txt").write_text("key\n")
+        (person / "datasets.txt").write_text(datasets)
+        if start_date:
+            (person / "start_date.txt").write_text(start_date)
+        return person
+
+    def test_origin_is_not_saved_until_there_is_data(self):
+        self.setup_person("hrv_detail\n")
+        empty = mock.Mock(**{"get.return_value": None})
+        first = sync.sync_person(self.person, today=D("2026-01-20"), api_factory=lambda *a: empty)
+        self.assertEqual((first.status, first.origin), ("ok", "2026-01-20"))
+        fake = FakeApi(None, None)
+        second = sync.sync_person(self.person, today=D("2026-01-21"), api_factory=lambda *a: fake)
+        self.assertEqual(second.origin, "2026-01-01")
+        self.assertIn("/hrv-service/hrv/2026-01-01", fake.calls)
+
+    def test_origin_is_found_when_garmin_fails_for_large_ranges(self):
+        def get(path, params):
+            if "activities" in path:
+                return []
+            if params["startDate"] != params["endDate"]:
+                raise HttpError(status_code=500, method="GET", url=path, response_text="")
+            return {"data": [{"calendarDate": params["startDate"],
+                              "includesWellnessData": "2025-11-05" <= params["startDate"]}]}
+        self.assertEqual(sync.detect_origin(mock.Mock(get=get), D("2026-01-20")), D("2025-11-05"))
+
+    def test_problem_with_one_person_does_not_stop_the_others(self):
+        self.setup_person("hrv_detail\n", "2026/01/01")
+        self.setup_person("hrv_detail\n", "2026-01-01", name="ben")
+        self.setup_person("hrv_detail\n", "2026-01-01", name="carl")
+
+        def factory(person_dir, key):
+            if person_dir.name == "ben":
+                raise RuntimeError("unexpected")
+            return FakeApi(None, None)
+
+        results = []
+        run = sync.sync_person
+        with mock.patch.object(sync, "sync_person", lambda p: results.append(
+                run(p, today=D("2026-01-20"), api_factory=factory)) or results[-1]):
+            self.assertEqual(sync.main(self.tmp), 1)
+        self.assertIn("invalid date in", results[0].status)
+        self.assertEqual(results[1].status, "failed: RuntimeError: unexpected")
+        self.assertEqual((results[2].status, results[2].rows), ("ok", 20))
+        self.assertIn("unexpected", (self.tmp / "ben" / "sync.log").read_text())
+
     def test_missing_only_fills_gaps_before_today_and_writes_report(self):
         sync.prepare(self.person)
         (self.person / "api_key.txt").write_text("key\n")

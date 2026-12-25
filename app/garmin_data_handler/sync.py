@@ -208,22 +208,35 @@ def _setup_logging(person_dir: Path) -> None:
 
 # ---------- download ----------
 
-def detect_origin(api: Api, today: date) -> date:
-    """First day with data: oldest activity, or oldest daily summary found going back a year at a time."""
-    found = today
+def summary_days(api: Api, start: date, end: date) -> list[date]:
+    """Days with data in a range of daily summaries. Ranges that Garmin fails for are split."""
+    try:
+        resp = api.get("/usersummary-service/v2/dailysummaries",
+                       {"startDate": start.isoformat(), "endDate": end.isoformat()})
+    except (HttpError, requests.ReadTimeout) as e:
+        if not is_server_error(e) or start >= end:
+            raise
+        mid = start + (end - start) // 2
+        return summary_days(api, start, mid) + summary_days(api, mid + timedelta(days=1), end)
+    return [date.fromisoformat(x["calendarDate"]) for x in (resp or {}).get("data") or []
+            if x.get("includesWellnessData") or x.get("includesActivityData")]
+
+
+def detect_origin(api: Api, today: date) -> date | None:
+    """First day with data: oldest activity, or oldest daily summary found going back a year at a time.
+
+    None when there is no data yet."""
+    found = None
     oldest = api.get(BY_NAME["activities"].path,
                      {"start": 0, "limit": 1, "sortOrder": "asc", "excludeChildren": "false"})
     if oldest:
-        found = min(found, date.fromisoformat(oldest[0]["startTimeLocal"][:10]))
+        found = date.fromisoformat(oldest[0]["startTimeLocal"][:10])
     end, empty_years = today, 0
     while empty_years < 2 and end > EARLIEST:
         start = end - timedelta(days=364)
-        resp = api.get("/usersummary-service/v2/dailysummaries",
-                       {"startDate": start.isoformat(), "endDate": end.isoformat()})
-        days = [date.fromisoformat(x["calendarDate"]) for x in (resp or {}).get("data") or []
-                if x.get("includesWellnessData") or x.get("includesActivityData")]
+        days = summary_days(api, start, end)
         if days:
-            found, empty_years = min(found, min(days)), 0
+            found, empty_years = min([*days, found or today]), 0
         else:
             empty_years += 1
         end = start - timedelta(days=1)
@@ -291,14 +304,21 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
         api = api_factory(person_dir, api_key)
         start_file = person_dir / START_DATE_FILE
         if start_file.exists() and start_file.read_text().strip():
-            origin = date.fromisoformat(start_file.read_text().strip())
+            try:
+                origin = date.fromisoformat(start_file.read_text().strip())
+            except ValueError:
+                raise StopRun(f"invalid date in {start_file} (use yyyy-MM-dd)") from None
         elif db.get_meta(conn, "origin_date"):
             origin = date.fromisoformat(db.get_meta(conn, "origin_date"))
         else:
             origin = detect_origin(api, today)
-            db.set_meta(conn, "origin_date", origin.isoformat())
-            conn.commit()
-            log.info("Origin date detected: %s", origin)
+            if origin:
+                db.set_meta(conn, "origin_date", origin.isoformat())
+                conn.commit()
+                log.info("Origin date detected: %s", origin)
+            else:  # not saved: the watch may not have synced yet, so the next run looks again
+                origin = today
+                log.warning("No data found yet")
         res.origin = origin.isoformat()
         window_start = today - timedelta(days=REFETCH_DAYS - 1)
         datasets = read_datasets(person_dir / DATASETS_FILE)
@@ -361,6 +381,9 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
     except StopRun as e:
         res.status = f"{'auth failed' if isinstance(e, AuthError) else 'stopped'}: {e}"
         log.error("STOP %s: %s", person_dir.name, e)
+    except Exception as e:  # the other people must still be backed up
+        res.status = f"failed: {type(e).__name__}: {e}"
+        log.exception("STOP %s", person_dir.name)
     finally:
         conn.close()
     log.info("=== done: ok=%d failed=%d rows=%d ===", res.ok, res.failed, res.rows)
