@@ -314,6 +314,19 @@ class SyncPersonTest(unittest.TestCase):
                       "hrv": {"userProfilePk": 1}, "weight": None})
         self.assertEqual((normal.failed, normal.rows), (0, 3))
 
+    def test_personal_data_stays_private(self):
+        self.setup_person("hrv_detail\n", "2026-01-20")
+        error = HttpError(status_code=400, method="GET", url="https://garmin.test/hrv", response_text="PRIVATE")
+        for api in (mock.Mock(**{"get.side_effect": error}), None):
+            factory = mock.Mock(return_value=api) if api else mock.Mock(side_effect=error)
+            res = sync.sync_person(self.person, today=D("2026-01-20"), api_factory=factory)
+            self.assertIn("returned HTTP 400", res.status + str(res.failures))
+            self.assertNotIn("PRIVATE", res.status + str(res.failures))
+        for path in self.person.iterdir():
+            self.assertNotIn(b"PRIVATE", path.read_bytes(), path.name)
+        for name in ("garmin.sqlite", "sync.log", "api_key.txt"):
+            self.assertEqual((self.person / name).stat().st_mode & 0o777, 0o600, name)
+
     def test_missing_only_fills_gaps_before_today_and_writes_report(self):
         sync.prepare(self.person)
         (self.person / "api_key.txt").write_text("key\n")

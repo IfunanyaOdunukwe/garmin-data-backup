@@ -23,7 +23,7 @@ def new_person(root: Path, name: str) -> Path:
     person_dir = _person_dir(root, name)
     if person_dir.exists():
         raise ValueError(f"Person already exists: {person_dir}")
-    person_dir.mkdir(parents=True)
+    person_dir.mkdir(mode=0o700, parents=True)
     prepare(person_dir)
     return person_dir
 

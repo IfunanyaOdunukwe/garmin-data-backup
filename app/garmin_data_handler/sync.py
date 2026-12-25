@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+import traceback
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -50,6 +51,13 @@ class AuthError(StopRun):
 def is_server_error(e: Exception) -> bool:
     """Garmin failed on this request. A smaller date range may still work."""
     return isinstance(e, requests.ReadTimeout) or isinstance(e, HttpError) and e.status_code >= 500
+
+
+def describe(e: Exception) -> str:
+    """Error text for logs. Without Garmin's response, which can hold personal data."""
+    if isinstance(e, HttpError):
+        return f"{e.method} {e.url} returned HTTP {e.status_code}"
+    return str(e)
 
 
 # ---------- planning ----------
@@ -194,7 +202,8 @@ def prepare(person_dir: Path) -> str | None:
     if not key_file.exists():
         key_file.touch(mode=0o600)
     key_file.chmod(0o600)
-    (person_dir / LOG_FILE).touch()
+    for name in (LOG_FILE, DB_FILE):  # health data: new files are only for the owner
+        (person_dir / name).touch(mode=0o600)
     if not (person_dir / DATASETS_FILE).exists():
         (person_dir / DATASETS_FILE).write_text(datasets_template())
     db.connect(person_dir / DB_FILE).close()
@@ -394,11 +403,11 @@ def _sync_person(person_dir: Path, today: date | None, api_factory, full: bool, 
 
         def part_failed(name: str, activity_id: str, e: Exception) -> None:
             what = f"{name} of activity {activity_id}"
-            db.log(conn, run_id, name, None, None, "failed", error=f"{what}: {e}"[:2000])
+            db.log(conn, run_id, name, None, None, "failed", error=f"{what}: {describe(e)}"[:2000])
             conn.commit()
             res.failed += 1
-            res.failures.append(f"{what}: {str(e)[:200]}")
-            log.warning("FAIL %s: %s", what, e)
+            res.failures.append(f"{what}: {describe(e)[:200]}")
+            log.warning("FAIL %s: %s", what, describe(e))
 
         activities = ActivityFetcher(api, conn, part_failed)
 
@@ -437,12 +446,12 @@ def _sync_person(person_dir: Path, today: date | None, api_factory, full: bool, 
                         log.warning("SPLIT %s %s..%s after %s", ds.name, start, end,
                                     f"HTTP {e.status_code}" if isinstance(e, HttpError) else type(e).__name__)
                         continue
-                    db.log(conn, run_id, ds.name, start.isoformat(), end.isoformat(), "failed", error=str(e)[:2000],
+                    db.log(conn, run_id, ds.name, start.isoformat(), end.isoformat(), "failed", error=describe(e)[:2000],
                            data_until=data_until)
                     conn.commit()
                     res.failed += 1
-                    res.failures.append(f"{ds.name} {start}..{end}: {str(e)[:200]}")
-                    log.warning("FAIL %s %s..%s: %s", ds.name, start, end, e)
+                    res.failures.append(f"{ds.name} {start}..{end}: {describe(e)[:200]}")
+                    log.warning("FAIL %s %s..%s: %s", ds.name, start, end, describe(e))
                     continue
                 db.log(conn, run_id, ds.name, start.isoformat(), end.isoformat(), "ok", rows=n,
                        data_until=data_until)
@@ -460,8 +469,8 @@ def _sync_person(person_dir: Path, today: date | None, api_factory, full: bool, 
         res.status = f"{'auth failed' if isinstance(e, AuthError) else 'stopped'}: {e}"
         log.error("STOP %s: %s", person_dir.name, e)
     except Exception as e:  # the other people must still be backed up
-        res.status = f"failed: {type(e).__name__}: {e}"
-        log.exception("STOP %s", person_dir.name)
+        res.status = f"failed: {type(e).__name__}: {describe(e)}"
+        log.error("STOP %s: %s\n%s", person_dir.name, res.status, "".join(traceback.format_tb(e.__traceback__)))
     finally:
         conn.close()
     log.info("=== done: ok=%d failed=%d rows=%d ===", res.ok, res.failed, res.rows)
@@ -471,6 +480,7 @@ def _sync_person(person_dir: Path, today: date | None, api_factory, full: bool, 
 def write_missing_report(person_root: Path, results: list[Result]) -> Path:
     """Append the outcome of a missing-data retrieval to one log file in the person root."""
     path = person_root / MISSING_LOG_FILE
+    path.touch(mode=0o600)
     with path.open("a") as f:
         f.write(f"=== missing data retrieval {datetime.now().isoformat(timespec='seconds')} ===\n")
         for r in results:
