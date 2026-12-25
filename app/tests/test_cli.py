@@ -103,7 +103,7 @@ class LegacyTest(unittest.TestCase):
     def test_single_path_argument_runs_legacy_main(self):
         root = tempfile.mkdtemp()
         r = subprocess.run([sys.executable, "-m", "garmin_data_handler", root], cwd=APP,
-                           capture_output=True, text=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1)
         self.assertIn("No person folders", r.stdout + r.stderr)
 
