@@ -21,6 +21,29 @@ def _as_list(response: Any) -> list:
     return response if isinstance(response, list) else [response]
 
 
+def _list(response: Any) -> list:
+    """For endpoints that answer with a list. Anything else is an error, not "no data"."""
+    if response and not isinstance(response, list):
+        raise ValueError("unexpected response: not a list")
+    return response or []
+
+
+def _list_in(name: str, *others: str) -> Rows:
+    """For endpoints that answer with a list in an object. ``others``: fields that may come without the list."""
+    def rows(response: Any) -> list:
+        if not response:
+            return []
+        if not isinstance(response, dict) or not response.keys() & {name, *others}:
+            raise ValueError(f"unexpected response: no {name!r}")
+        return _list(response.get(name))
+    return rows
+
+
+def _date_in(name: str) -> Key:
+    """Key of a row in a date range. Empty when the item has no date."""
+    return lambda item, _: str(item.get(name) or "")
+
+
 def _calendar_date(item: dict, requested: str) -> str:
     return str(item.get("calendarDate") or requested)
 
@@ -50,30 +73,31 @@ DATASETS: list[Dataset] = [
     # --- date ranges: cheap ---
     Dataset("daily_summary", "/usersummary-service/v2/dailysummaries", "range",
             "UserDailySummaryV2DTO", 365, {"startDate": "{start}", "endDate": "{end}"},
-            rows=lambda r: (r or {}).get("data") or []),
+            rows=_list_in("data"), key=_date_in("calendarDate")),
     Dataset("steps_daily", "/usersummary-service/stats/steps/daily/{start}/{end}", "range",
-            "StepsDailyStatDTO", 28),
+            "StepsDailyStatDTO", 28, rows=_list, key=_date_in("calendarDate")),
     Dataset("stress_daily", "/usersummary-service/stats/stress/daily/{start}/{end}", "range",
-            "MultiValueWellnessChartItemDTO", 28),
+            "MultiValueWellnessChartItemDTO", 28, rows=_list, key=_date_in("calendarDate")),
     Dataset("hydration_daily", "/usersummary-service/stats/hydration/daily/{start}/{end}", "range",
-            "UserDailyHydrationDTO", 31),
+            "UserDailyHydrationDTO", 31, rows=_list, key=_date_in("calendarDate")),
     Dataset("sleep_daily", "/sleep-service/sleep/dailySleepSummariesByDate", "range",
-            "DailySleepDTO", 31, {"startDate": "{start}", "endDate": "{end}"}),
+            "DailySleepDTO", 31, {"startDate": "{start}", "endDate": "{end}"},
+            rows=_list, key=_date_in("calendarDate")),
     Dataset("body_battery_daily", "/wellness-service/wellness/bodyBattery/reports/daily", "range",
             "BodyBatteryDailyReportDTO", 31, {"startDate": "{start}", "endDate": "{end}"},
-            key=lambda item, d: str(item.get("date") or d)),
+            rows=_list, key=_date_in("date")),
     Dataset("hrv_summary", "/hrv-service/hrv/daily/{start}/{end}", "range",
-            "HrvSummaryDTO", 28, rows=lambda r: (r or {}).get("hrvSummaries") or []),
+            "HrvSummaryDTO", 28, rows=_list_in("hrvSummaries", "userProfilePk"), key=_date_in("calendarDate")),
     Dataset("weight_daily", "/weight-service/weight/range/{start}/{end}", "range",
             "DailyWeightSummary", 365, {"includeAll": "true"},
-            rows=lambda r: (r or {}).get("dailyWeightSummaries") or [],
-            key=lambda item, d: str(item.get("summaryDate") or d), sparse=True),
+            rows=_list_in("dailyWeightSummaries", "totalAverage", "previousDateWeight", "nextDateWeight"),
+            key=_date_in("summaryDate"), sparse=True),
     # /weight-service/weight/all is skipped: it returns HTTP 400 for every range;
     # weight_daily.allWeightMetrics already holds every entry.
     Dataset("weight_goals", "/goal-service/goal/user/effective/weightgoal/{start}/{end}", "range",
             "UserGoalsRangeDTO", 28, key=lambda item, d: d, sparse=True),
     Dataset("wellness_activity", "/wellnessactivity-service/activity/summary/range/{start}/{end}",
-            "range", "WellnessActivitySummaryDTO", 28,
+            "range", "WellnessActivitySummaryDTO", 28, rows=_list,
             key=lambda item, d: json.dumps(item.get("activityUuid"), sort_keys=True), sparse=True),
     # --- one call per day: expensive (~365 calls per year each) ---
     Dataset("hrv_detail", "/hrv-service/hrv/{date}", "day", "HrvChartDTO",

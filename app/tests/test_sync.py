@@ -296,6 +296,24 @@ class SyncPersonTest(unittest.TestCase):
         self.assertEqual((first.status, first.ok), ("ok", 20))
         self.assertEqual(sync.sync_person(self.person, today=D("2026-01-20"), api_factory=FakeApi).status, "ok")
 
+    def test_unexpected_response_is_reported_and_tried_again(self):
+        self.setup_person("daily_summary\nsteps_daily\nsleep_daily\nhrv_summary\nweight_daily\n", "2026-01-01")
+
+        def run(answers):
+            api = mock.Mock(get=lambda path, params=None: next(v for k, v in answers.items() if k in path))
+            return sync.sync_person(self.person, today=D("2026-01-20"), api_factory=lambda *a: api)
+
+        changed = run({"dailysummaries": {"summaries": [{}]}, "steps": {"message": "moved"},
+                       "sleep": [{"day": "2026-01-02"}], "hrv": [], "weight": {"totalAverage": {}}})
+        self.assertEqual([f.split(":")[0].split()[0] for f in changed.failures],
+                         ["daily_summary", "steps_daily", "sleep_daily"])
+        self.assertEqual((changed.ok, changed.rows), (2, 0))  # nothing for HRV and weight is a normal answer
+        normal = run({"dailysummaries": {"data": [{"calendarDate": "2026-01-02"}]},
+                      "steps": [{"calendarDate": "2026-01-02"}],
+                      "sleep": [{"calendarDate": "2026-01-02"}, {"calendarDate": None}],
+                      "hrv": {"userProfilePk": 1}, "weight": None})
+        self.assertEqual((normal.failed, normal.rows), (0, 3))
+
     def test_missing_only_fills_gaps_before_today_and_writes_report(self):
         sync.prepare(self.person)
         (self.person / "api_key.txt").write_text("key\n")

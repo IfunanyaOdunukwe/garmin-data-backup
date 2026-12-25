@@ -268,9 +268,14 @@ def fetch_chunk(api: Api, conn, ds: Dataset, start: date, end: date, today: date
               "date": start.isoformat(), "today": today.isoformat()}
     resp = api.get(ds.path.format(**values), {k: v.format(**values) for k, v in ds.params.items()})
     items = ds.rows(resp)
-    for item in items:
-        db.upsert(conn, ds, ds.key(item, start.isoformat()), item)
-    return len(items)
+    keyed = [(key, item) for item in items if (key := ds.key(item, start.isoformat()))]
+    if items and not keyed:
+        raise ValueError("unexpected response: items without a date")
+    if len(keyed) < len(items):
+        log.warning("SKIP %s %s..%s: %d items without a date", ds.name, start, end, len(items) - len(keyed))
+    for key, item in keyed:
+        db.upsert(conn, ds, key, item)
+    return len(keyed)
 
 
 class ActivityFetcher:
