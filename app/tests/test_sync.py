@@ -214,6 +214,17 @@ class SyncPersonTest(unittest.TestCase):
         self.assertEqual((results[2].status, results[2].rows), ("ok", 20))
         self.assertIn("unexpected", (self.tmp / "ben" / "sync.log").read_text())
 
+    def test_all_pages_of_activities_are_read_when_garmin_returns_short_pages(self):
+        self.setup_person("activities\n", "2026-01-01")
+        fake = FakeApi(None, None)
+        ids = list(range(1, 251))
+        get = fake.get
+        fake.get = lambda path, params=None: (
+            [{"activityId": i} for i in ids[params["start"]:params["start"] + 40]]
+            if "activities/search" in path else get(path, params))
+        res = sync.sync_person(self.person, today=D("2026-01-20"), api_factory=lambda *a: fake)
+        self.assertEqual((res.failed, res.rows), (0, 250))
+
     def test_missing_only_fills_gaps_before_today_and_writes_report(self):
         sync.prepare(self.person)
         (self.person / "api_key.txt").write_text("key\n")

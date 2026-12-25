@@ -26,7 +26,7 @@ TOKEN_FILE = "token.json"
 
 REFETCH_DAYS = 7  # Garmin finalizes recent days later (sleep, HRV), so these are always downloaded again
 MAX_LATE_DAYS = 30  # how long to keep asking for days the watch has not synced yet
-PAGE_SIZE = 100
+PAGE_SIZE = 99  # Garmin's default
 EARLIEST = date(2000, 1, 1)
 
 log = logging.getLogger("garmin_data_handler")
@@ -254,10 +254,14 @@ def fetch_chunk(api: Api, conn, ds: Dataset, start: date, end: date, today: date
 
 
 def fetch_activities(api: Api, conn, ds: Dataset, start: date, end: date, refresh: bool) -> int:
-    count, offset = 0, 0
+    seen: set[str] = set()
+    offset = 0
     while True:
         items = api.get(ds.path, {"start": offset, "limit": PAGE_SIZE, "startDate": start.isoformat(),
                                   "endDate": end.isoformat(), "excludeChildren": "false"}) or []
+        # A page can be shorter than asked for, so only a page without new activities is the end.
+        if all(str(item["activityId"]) in seen for item in items):
+            return len(seen)
         for item in items:
             aid = str(item["activityId"])
             db.upsert(conn, ds, aid, item)
@@ -268,10 +272,8 @@ def fetch_activities(api: Api, conn, ds: Dataset, start: date, end: date, refres
             if not db.has_row(conn, "activity_file", aid):
                 db.save_file(conn, aid, api.download(aid))
             conn.commit()  # keep finished activities if the run stops mid-chunk
-            count += 1
-        if len(items) < PAGE_SIZE:
-            return count
-        offset += PAGE_SIZE
+            seen.add(aid)
+        offset += len(items)
 
 
 @dataclass
