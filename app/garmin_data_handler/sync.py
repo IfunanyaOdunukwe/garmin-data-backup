@@ -358,10 +358,13 @@ class Result:
 def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
                 full: bool = False, missing_only: bool = False) -> Result:
     """``missing_only``: download only the days before today that have no row yet."""
-    with person_lock(person_dir) as locked:
-        if not locked:
-            return Result(person_dir.name, status="skipped: another sync is running")
-        return _sync_person(person_dir, today, api_factory, full, missing_only)
+    try:
+        with person_lock(person_dir) as locked:
+            if not locked:
+                return Result(person_dir.name, status="skipped: another sync is running")
+            return _sync_person(person_dir, today, api_factory, full, missing_only)
+    except Exception as e:  # the folder or database cannot be used, so there may be no log either
+        return Result(person_dir.name, status=f"failed: {type(e).__name__}: {describe(e)}")
 
 
 def _sync_person(person_dir: Path, today: date | None, api_factory, full: bool, missing_only: bool) -> Result:

@@ -296,6 +296,12 @@ class SyncPersonTest(unittest.TestCase):
         self.assertEqual((first.status, first.ok), ("ok", 20))
         self.assertEqual(sync.sync_person(self.person, today=D("2026-01-20"), api_factory=FakeApi).status, "ok")
 
+    def test_database_that_cannot_be_opened_is_reported(self):
+        self.setup_person("hrv_detail\n", "2026-01-01")
+        with mock.patch.object(db, "connect", side_effect=sqlite3.OperationalError("database is locked")):
+            res = sync.sync_person(self.person, today=D("2026-01-20"), api_factory=FakeApi)
+        self.assertEqual(res.status, "failed: OperationalError: database is locked")
+
     def test_unexpected_response_is_reported_and_tried_again(self):
         self.setup_person("daily_summary\nsteps_daily\nsleep_daily\nhrv_summary\nweight_daily\n", "2026-01-01")
 
