@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from garmin_personal_api import GarminPersonalApiClient, HttpError, PersonalApiAuthenticator
+from garmin_personal_api import (GarminPersonalApiClient, GarminPersonalApiError, HttpError,
+                                 PersonalApiAuthenticator)
 
 from . import db
 from .datasets import ACTIVITY_DETAIL, ACTIVITY_WORKOUTS, BY_NAME, DATASETS, Dataset
@@ -31,8 +32,17 @@ EARLIEST = date(2000, 1, 1)
 log = logging.getLogger("garmin_data_handler")
 
 
-class AuthError(Exception):
-    """The API key or token is not accepted. Stop this person."""
+class StopRun(Exception):
+    """Further requests are pointless now. Stop this person; the next run continues."""
+
+
+class AuthError(StopRun):
+    """The API key or token is not accepted."""
+
+
+def is_server_error(e: Exception) -> bool:
+    """Garmin failed on this request. A smaller date range may still work."""
+    return isinstance(e, requests.ReadTimeout) or isinstance(e, HttpError) and e.status_code >= 500
 
 
 # ---------- planning ----------
@@ -56,39 +66,74 @@ def plan(origin: date, today: date, covered: set[date], max_days: int,
 # ---------- API with retry ----------
 
 class Api:
+    """Garmin client that waits and tries again, and ends the run when Garmin is not available."""
+
+    PROBE = "/userprofile-service/userprofile/settings"  # small request that shows whether Garmin answers at all
+
     def __init__(self, person_dir: Path, api_key: str):
         self._key = api_key
         self._auth = PersonalApiAuthenticator(bearer_token_cache_file=person_dir / TOKEN_FILE)
-        try:
-            token = self._auth.obtain_token(api_key)
-        except HttpError as e:
-            raise AuthError(f"API key rejected: HTTP {e.status_code}") from e
-        self.client = GarminPersonalApiClient(token.access_token)
+        self._server_errors: dict[str, int] = {}  # service -> failed requests in a row
+        self.client = GarminPersonalApiClient(self._token())
 
-    def _call(self, fn, *args, **kwargs) -> Any:
-        refreshed = False
-        for attempt in range(6):
+    def _token(self, force_refresh: bool = False) -> str:
+        try:
+            return self._retry("token", self._auth.obtain_token, self._key, force_refresh=force_refresh).access_token
+        except HttpError as e:
+            if e.status_code in (400, 401, 403):
+                raise AuthError(f"API key rejected: HTTP {e.status_code}") from e
+            raise StopRun(f"no access token: HTTP {e.status_code}") from e
+        except (requests.RequestException, GarminPersonalApiError) as e:
+            raise StopRun(f"no access token: {type(e).__name__}") from e
+
+    def _call(self, service: str, fn, *args, **kwargs) -> Any:
+        try:
+            return self._retry(service, fn, *args, **kwargs)
+        except HttpError as e:
+            if e.status_code != 401:
+                raise
+        self.client.update_bearer_token(self._token(force_refresh=True))
+        try:
+            return self._retry(service, fn, *args, **kwargs)
+        except HttpError as e:
+            if e.status_code == 401:
+                raise AuthError("HTTP 401 after token refresh") from e
+            raise
+
+    def _retry(self, service: str, fn, *args, **kwargs) -> Any:
+        attempt = 0
+        while True:
             try:
-                return fn(*args, **kwargs)
-            except HttpError as e:
-                if e.status_code == 401 and not refreshed:
-                    refreshed = True
-                    self.client.update_bearer_token(
-                        self._auth.obtain_token(self._key, force_refresh=True).access_token)
-                    continue
-                if e.status_code == 401:
-                    raise AuthError("HTTP 401 after token refresh") from e
-                # 5xx: retry briefly, then the caller splits the range into smaller parts
-                if (e.status_code == 429 and attempt < 5) or (e.status_code >= 500 and attempt < 2):
-                    self._wait(attempt, f"HTTP {e.status_code}")
-                    continue
-                raise
-            except requests.RequestException as e:
-                if attempt < 5:
-                    self._wait(attempt, type(e).__name__)
-                    continue
-                raise
-        raise AssertionError("unreachable")
+                result = fn(*args, **kwargs)
+                self._server_errors.pop(service, None)
+                return result
+            except requests.JSONDecodeError:
+                raise  # an answer, but not JSON: asking again does not help
+            except (HttpError, requests.RequestException) as e:
+                reason = f"HTTP {e.status_code}" if isinstance(e, HttpError) else type(e).__name__
+                if is_server_error(e):
+                    # Retry briefly, then the caller splits the range into smaller parts.
+                    # A service that keeps failing while others work gets no more waiting.
+                    if attempt >= 2 or self._server_errors.get(service, 0) >= 3:
+                        self._count_server_error(service)
+                        raise
+                elif isinstance(e, HttpError) and e.status_code != 429:
+                    raise
+                elif attempt >= 5:
+                    raise StopRun(f"{reason} after {attempt + 1} attempts") from e
+            self._wait(attempt, reason)
+            attempt += 1
+
+    def _count_server_error(self, service: str) -> None:
+        """After every third failure in a row, end the run if the whole of Garmin is down."""
+        count = self._server_errors[service] = self._server_errors.get(service, 0) + 1
+        if count % 3 or service == "token":
+            return
+        try:
+            self.client.get(self.PROBE)
+        except (HttpError, requests.RequestException) as e:
+            if not isinstance(e, HttpError) or e.status_code >= 500 or e.status_code == 429:
+                raise StopRun("Garmin is not available") from e
 
     @staticmethod
     def _wait(attempt: int, reason: str) -> None:
@@ -98,7 +143,7 @@ class Api:
 
     def get(self, path: str, params: dict | None = None) -> Any:
         try:
-            return self._call(self.client.get, path, params=params or None)
+            return self._call(path.split("/")[1], self.client.get, path, params=params or None)
         except HttpError as e:
             if e.status_code == 404:  # Garmin uses 404 for "no data for this day"
                 return None
@@ -106,7 +151,7 @@ class Api:
 
     def download(self, activity_id: str) -> bytes | None:
         try:
-            return self._call(self.client.download_activity, activity_id)
+            return self._call("download-service", self.client.download_activity, activity_id)
         except HttpError as e:
             if e.status_code == 404:  # e.g. manual activity: no original file
                 return None
@@ -285,15 +330,16 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
                         n = fetch_activities(api, conn, ds, start, end, refresh=full or end >= window_start)
                     else:
                         n = fetch_chunk(api, conn, ds, start, end, today)
-                except AuthError:
+                except StopRun:
                     raise
                 except Exception as e:
                     conn.rollback()
-                    # Garmin returns 5xx for some large ranges that work in smaller parts
-                    if isinstance(e, HttpError) and e.status_code >= 500 and start < end:
+                    # Garmin fails for some large ranges that work in smaller parts
+                    if is_server_error(e) and start < end:
                         mid = start + (end - start) // 2
                         chunks[:0] = [(start, mid), (mid + timedelta(days=1), end)]
-                        log.warning("SPLIT %s %s..%s after HTTP %s", ds.name, start, end, e.status_code)
+                        log.warning("SPLIT %s %s..%s after %s", ds.name, start, end,
+                                    f"HTTP {e.status_code}" if isinstance(e, HttpError) else type(e).__name__)
                         continue
                     db.log(conn, run_id, ds.name, start.isoformat(), end.isoformat(), "failed", error=str(e)[:2000],
                            data_until=data_until)
@@ -312,8 +358,8 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
                 res.missing[ds.name] = (len(gaps), len(db.missing_days(conn, ds, origin, last)))
                 log.info("MISSING %s: %d days without data, %d left after retrieval",
                          ds.name, *res.missing[ds.name])
-    except AuthError as e:
-        res.status = f"auth failed: {e}"
+    except StopRun as e:
+        res.status = f"{'auth failed' if isinstance(e, AuthError) else 'stopped'}: {e}"
         log.error("STOP %s: %s", person_dir.name, e)
     finally:
         conn.close()
