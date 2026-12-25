@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import requests
 from garmin_personal_api import (GarminPersonalApiClient, GarminPersonalApiError, HttpError,
                                  PersonalApiAuthenticator)
+
+try:
+    import fcntl
+except ImportError:  # Windows: no protection against two syncs at once
+    fcntl = None
 
 from . import db
 from .datasets import ACTIVITY_DETAIL, ACTIVITY_WORKOUTS, BY_NAME, DATASETS, Dataset
@@ -23,6 +29,7 @@ DB_FILE = "garmin.sqlite"
 DATASETS_FILE = "datasets.txt"
 START_DATE_FILE = "start_date.txt"
 TOKEN_FILE = "token.json"
+LOCK_FILE = "sync.lock"
 
 REFETCH_DAYS = 7  # Garmin finalizes recent days later (sleep, HRV), so these are always downloaded again
 MAX_LATE_DAYS = 30  # how long to keep asking for days the watch has not synced yet
@@ -194,6 +201,19 @@ def prepare(person_dir: Path) -> str | None:
     return key_file.read_text().strip() or None
 
 
+@contextmanager
+def person_lock(person_dir: Path) -> Iterator[bool]:
+    """Yield False when another sync of this person is running. A crash or power cut releases the lock."""
+    with (person_dir / LOCK_FILE).open("a") as f:
+        try:
+            if fcntl:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
 def _setup_logging(person_dir: Path) -> None:
     for h in list(log.handlers):
         log.removeHandler(h)
@@ -324,6 +344,13 @@ class Result:
 def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
                 full: bool = False, missing_only: bool = False) -> Result:
     """``missing_only``: download only the days before today that have no row yet."""
+    with person_lock(person_dir) as locked:
+        if not locked:
+            return Result(person_dir.name, status="skipped: another sync is running")
+        return _sync_person(person_dir, today, api_factory, full, missing_only)
+
+
+def _sync_person(person_dir: Path, today: date | None, api_factory, full: bool, missing_only: bool) -> Result:
     res = Result(person_dir.name)
     api_key = prepare(person_dir)
     if api_key is None:

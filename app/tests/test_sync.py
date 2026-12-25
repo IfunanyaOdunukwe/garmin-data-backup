@@ -283,6 +283,19 @@ class SyncPersonTest(unittest.TestCase):
         self.addCleanup(conn.close)
         self.assertEqual(conn.execute("SELECT activityName FROM activity_detail").fetchall(), [("Run",)])
 
+    def test_second_sync_of_the_same_person_is_skipped(self):
+        self.setup_person("hrv_detail\n", "2026-01-01")
+        other = []
+
+        def factory(*args):
+            other.append(sync.sync_person(self.person, today=D("2026-01-20"), api_factory=FakeApi))
+            return FakeApi(*args)
+
+        first = sync.sync_person(self.person, today=D("2026-01-20"), api_factory=factory)
+        self.assertEqual((other[0].status, other[0].ok), ("skipped: another sync is running", 0))
+        self.assertEqual((first.status, first.ok), ("ok", 20))
+        self.assertEqual(sync.sync_person(self.person, today=D("2026-01-20"), api_factory=FakeApi).status, "ok")
+
     def test_missing_only_fills_gaps_before_today_and_writes_report(self):
         sync.prepare(self.person)
         (self.person / "api_key.txt").write_text("key\n")

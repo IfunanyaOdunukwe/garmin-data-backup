@@ -57,7 +57,7 @@ def _endpoint_description(ds: Dataset) -> str:
 
 
 def connect(db_file: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_file)
+    conn = sqlite3.connect(db_file, timeout=30)  # wait for another program that is writing
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS sync_log (
