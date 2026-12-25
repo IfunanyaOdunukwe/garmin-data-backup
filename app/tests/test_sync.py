@@ -5,7 +5,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
-from garmin_personal_api import HttpError
+from garmin_personal_api import GarminPersonalApiError, HttpError
 
 from garmin_data_handler import db, sync
 
@@ -224,6 +224,64 @@ class SyncPersonTest(unittest.TestCase):
             if "activities/search" in path else get(path, params))
         res = sync.sync_person(self.person, today=D("2026-01-20"), api_factory=lambda *a: fake)
         self.assertEqual((res.failed, res.rows), (0, 250))
+
+    def test_failed_activity_part_does_not_block_others_and_is_retried(self):
+        self.setup_person("activities\n", "2026-01-01")
+        broken = {"file": True, "detail": True}
+        locked = []
+
+        def get(path, params=None):
+            if "search" in path:
+                return [{"activityId": i} for i in (3, 2, 1)] if params["start"] == 0 else []
+            if path.endswith("/2") and broken["detail"]:
+                raise HttpError(status_code=400, method="GET", url=path, response_text="")
+            return [] if path.endswith("workouts") else {"activityId": int(path.split("/")[-1])}
+
+        def download(activity_id):
+            other = sqlite3.connect(self.person / "garmin.sqlite", timeout=0)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                locked.append(activity_id)
+            other.close()
+            if broken["file"] and activity_id == "3":
+                raise GarminPersonalApiError("The original activity file response was empty")
+            return None if broken["file"] and activity_id == "1" else b"PK"
+
+        def run(day):
+            api = mock.Mock(get=mock.Mock(side_effect=get), download=mock.Mock(side_effect=download))
+            res = sync.sync_person(self.person, today=D(day), api_factory=lambda *a: api)
+            return res, [c.args[0] for c in api.download.call_args_list]
+
+        def query(sql):
+            conn = sqlite3.connect(self.person / "garmin.sqlite")
+            self.addCleanup(conn.close)
+            return conn.execute(sql).fetchall()
+
+        res, _ = run("2026-01-20")
+        self.assertEqual((res.ok, res.rows, res.failed), (1, 3, 2))
+        self.assertEqual(query("SELECT _key, zip FROM activity_file ORDER BY 1"), [("1", None), ("2", b"PK")])
+        self.assertEqual(locked, [])  # other programs can write during downloads
+
+        broken.update(file=False, detail=False)
+        res, downloads = run("2026-02-20")
+        self.assertEqual((res.failed, sorted(downloads)), (0, ["1", "3"]))
+        self.assertEqual(query("SELECT count(*) FROM activity_file WHERE zip = x'504B'"), [(3,)])
+        self.assertEqual(query("SELECT count(*) FROM activity_detail"), [(3,)])
+
+    def test_saved_activity_details_are_not_replaced_by_nothing(self):
+        self.setup_person("activities\n", "2026-01-01")
+        fake = FakeApi(None, None)
+        get = fake.get
+        detail = [{"activityId": 7, "activityName": "Run"}, None]
+        fake.get = lambda path, params=None: (
+            detail.pop(0) if path == "/activity-service/activity/7" else get(path, params))
+        for _ in range(2):
+            sync.sync_person(self.person, today=D("2026-01-20"), api_factory=lambda *a: fake)
+        self.assertEqual(detail, [])
+        conn = sqlite3.connect(self.person / "garmin.sqlite")
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute("SELECT activityName FROM activity_detail").fetchall(), [("Run",)])
 
     def test_missing_only_fills_gaps_before_today_and_writes_report(self):
         sync.prepare(self.person)

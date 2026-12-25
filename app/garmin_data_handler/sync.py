@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 from garmin_personal_api import (GarminPersonalApiClient, GarminPersonalApiError, HttpError,
@@ -253,27 +253,59 @@ def fetch_chunk(api: Api, conn, ds: Dataset, start: date, end: date, today: date
     return len(items)
 
 
-def fetch_activities(api: Api, conn, ds: Dataset, start: date, end: date, refresh: bool) -> int:
-    seen: set[str] = set()
-    offset = 0
-    while True:
-        items = api.get(ds.path, {"start": offset, "limit": PAGE_SIZE, "startDate": start.isoformat(),
-                                  "endDate": end.isoformat(), "excludeChildren": "false"}) or []
-        # A page can be shorter than asked for, so only a page without new activities is the end.
-        if all(str(item["activityId"]) in seen for item in items):
-            return len(seen)
-        for item in items:
-            aid = str(item["activityId"])
-            db.upsert(conn, ds, aid, item)
-            if refresh or not db.has_row(conn, ACTIVITY_DETAIL.name, aid):
-                db.upsert(conn, ACTIVITY_DETAIL, aid, api.get(ACTIVITY_DETAIL.path.format(id=aid)))
-                db.upsert(conn, ACTIVITY_WORKOUTS, aid,
-                          api.get(ACTIVITY_WORKOUTS.path.format(id=aid)) or [])
-            if not db.has_row(conn, "activity_file", aid):
-                db.save_file(conn, aid, api.download(aid))
-            conn.commit()  # keep finished activities if the run stops mid-chunk
-            seen.add(aid)
-        offset += len(items)
+class ActivityFetcher:
+    """Downloads activities. A part that fails (details, workouts, file) does not stop the rest."""
+
+    def __init__(self, api: Api, conn, on_fail: Callable[[str, str, Exception], None]):
+        self.api, self.conn, self.on_fail = api, conn, on_fail
+        self._tried: set[str] = set()
+
+    def fetch(self, ds: Dataset, start: date, end: date, refresh: bool) -> int:
+        """List the activities of a date range and download their parts."""
+        seen: set[str] = set()
+        offset = 0
+        while True:
+            items = self.api.get(ds.path, {"start": offset, "limit": PAGE_SIZE, "startDate": start.isoformat(),
+                                           "endDate": end.isoformat(), "excludeChildren": "false"}) or []
+            # A page can be shorter than asked for, so only a page without new activities is the end.
+            if all(str(item["activityId"]) in seen for item in items):
+                return len(seen)
+            for item in items:
+                aid = str(item["activityId"])
+                db.upsert(self.conn, ds, aid, item)
+                self.conn.commit()  # no open transaction during the next downloads
+                self.fetch_parts(aid, refresh)
+                seen.add(aid)
+            offset += len(items)
+
+    def retry_missing(self) -> None:
+        """Try missing parts again for a while after the activity was last listed."""
+        for aid in db.incomplete_activities(self.conn, REFETCH_DAYS):
+            if aid not in self._tried:
+                self.fetch_parts(aid, refresh=False)
+
+    def fetch_parts(self, aid: str, refresh: bool) -> None:
+        self._tried.add(aid)
+        for ds in (ACTIVITY_DETAIL, ACTIVITY_WORKOUTS):
+            if refresh or not db.has_part(self.conn, ds.name, aid):
+                self._part(aid, ds.name, lambda: self.api.get(ds.path.format(id=aid)),
+                           lambda item: db.upsert(self.conn, ds, aid, item))
+        if not db.has_part(self.conn, "activity_file", aid):
+            self._part(aid, "activity_file", lambda: self.api.download(aid),
+                       lambda data: db.save_file(self.conn, aid, data))
+
+    def _part(self, aid: str, name: str, download: Callable[[], Any], save: Callable[[Any], None]) -> None:
+        try:
+            data = download()
+            # None = Garmin has nothing. Never replace a saved part with that.
+            if data is not None or not db.has_row(self.conn, name, aid):
+                save(data)
+            self.conn.commit()
+        except StopRun:
+            raise
+        except Exception as e:
+            self.conn.rollback()
+            self.on_fail(name, aid, e)
 
 
 @dataclass
@@ -328,6 +360,16 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
         # With daily_summary turned off its last day is outdated, so the watch sync is unknown.
         data_until = db.last_data_day(conn) if BY_NAME["daily_summary"] in datasets else None
 
+        def part_failed(name: str, activity_id: str, e: Exception) -> None:
+            what = f"{name} of activity {activity_id}"
+            db.log(conn, run_id, name, None, None, "failed", error=f"{what}: {e}"[:2000])
+            conn.commit()
+            res.failed += 1
+            res.failures.append(f"{what}: {str(e)[:200]}")
+            log.warning("FAIL %s: %s", what, e)
+
+        activities = ActivityFetcher(api, conn, part_failed)
+
         for ds in datasets:
             gaps: set[date] = set()
             if missing_only:
@@ -349,7 +391,7 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
                 start, end = chunks.pop(0)
                 try:
                     if ds.kind == "activities":
-                        n = fetch_activities(api, conn, ds, start, end, refresh=full or end >= window_start)
+                        n = activities.fetch(ds, start, end, refresh=full or end >= window_start)
                     else:
                         n = fetch_chunk(api, conn, ds, start, end, today)
                 except StopRun:
@@ -376,6 +418,8 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
                 res.ok += 1
                 res.rows += n
                 log.info("OK   %s %s..%s rows=%d", ds.name, start, end, n)
+            if ds.kind == "activities":
+                activities.retry_missing()
             if missing_only:
                 res.missing[ds.name] = (len(gaps), len(db.missing_days(conn, ds, origin, last)))
                 log.info("MISSING %s: %d days without data, %d left after retrieval",

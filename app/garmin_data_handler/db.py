@@ -141,6 +141,24 @@ def upsert(conn: sqlite3.Connection, ds: Dataset, key: str, item: Any) -> None:
                  values)
 
 
+def has_part(conn: sqlite3.Connection, table: str, activity_id: str) -> bool:
+    """Is this part of an activity saved? An empty row, saved when Garmin had nothing, does not count."""
+    filled = "zip IS NOT NULL" if table == "activity_file" else "raw_json <> 'null'"
+    return conn.execute(f'SELECT 1 FROM "{table}" WHERE _key = ? AND {filled}', (activity_id,)).fetchone() is not None
+
+
+def incomplete_activities(conn: sqlite3.Connection, days: int) -> list[str]:
+    """Activities listed in the last ``days`` days whose details, workouts or original file are missing."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    return [r[0] for r in conn.execute("""
+        SELECT a._key FROM activities a
+        LEFT JOIN activity_detail d ON d._key = a._key AND d.raw_json <> 'null'
+        LEFT JOIN activity_workouts w ON w._key = a._key AND w.raw_json <> 'null'
+        LEFT JOIN activity_file f ON f._key = a._key AND f.zip IS NOT NULL
+        WHERE a.fetched_at >= ? AND (d._key IS NULL OR w._key IS NULL OR f._key IS NULL)
+        ORDER BY a._key""", (since,))]
+
+
 def has_row(conn: sqlite3.Connection, table: str, key: str) -> bool:
     return conn.execute(f'SELECT 1 FROM "{table}" WHERE _key = ?', (key,)).fetchone() is not None
 
