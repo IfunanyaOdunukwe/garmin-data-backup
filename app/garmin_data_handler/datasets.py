@@ -44,6 +44,12 @@ def _date_in(name: str) -> Key:
     return lambda item, _: str(item.get(name) or "")
 
 
+def _sleep_date(item: dict, _: str) -> str:
+    """A day without a night's sleep has no date of its own, but can still hold naps."""
+    parts = [item, item.get("sleepNeed") or {}, *(item.get("dailyNapDTOS") or [])]
+    return next((str(p["calendarDate"]) for p in parts if p.get("calendarDate")), "")
+
+
 def _calendar_date(item: dict, requested: str) -> str:
     return str(item.get("calendarDate") or requested)
 
@@ -82,7 +88,7 @@ DATASETS: list[Dataset] = [
             "UserDailyHydrationDTO", 31, rows=_list, key=_date_in("calendarDate")),
     Dataset("sleep_daily", "/sleep-service/sleep/dailySleepSummariesByDate", "range",
             "DailySleepDTO", 31, {"startDate": "{start}", "endDate": "{end}"},
-            rows=_list, key=_date_in("calendarDate")),
+            rows=_list, key=_sleep_date),
     Dataset("body_battery_daily", "/wellness-service/wellness/bodyBattery/reports/daily", "range",
             "BodyBatteryDailyReportDTO", 31, {"startDate": "{start}", "endDate": "{end}"},
             rows=_list, key=_date_in("date")),

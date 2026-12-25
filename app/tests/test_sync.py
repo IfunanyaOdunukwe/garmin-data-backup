@@ -333,6 +333,22 @@ class SyncPersonTest(unittest.TestCase):
         for name in ("garmin.sqlite", "sync.log", "api_key.txt"):
             self.assertEqual((self.person / name).stat().st_mode & 0o777, 0o600, name)
 
+    def test_day_with_only_a_nap_is_saved_under_its_own_date(self):
+        self.setup_person("sleep_daily\n", "2026-01-10")
+        nights = [{"calendarDate": "2026-01-10", "sleepTimeSeconds": 28800},
+                  {"napTimeSeconds": 1200, "sleepNeed": {"calendarDate": "2026-01-11"},
+                   "nextSleepNeed": {"calendarDate": "2026-01-12"}},
+                  {"napTimeSeconds": 600, "dailyNapDTOS": [{"calendarDate": "2026-01-12"}]},
+                  {"retro": False}]
+        api = mock.Mock(**{"get.return_value": nights})
+        res = sync.sync_person(self.person, today=D("2026-01-13"), api_factory=lambda *a: api)
+        self.assertEqual((res.failed, res.rows), (0, 3))
+        conn = sqlite3.connect(self.person / "garmin.sqlite")
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute("SELECT _key, sleepTimeSeconds, napTimeSeconds FROM sleep_daily ORDER BY 1").fetchall(),
+                         [("2026-01-10", 28800, None), ("2026-01-11", None, 1200), ("2026-01-12", None, 600)])
+        self.assertIn("1 items without a date", (self.person / "sync.log").read_text())
+
     def test_missing_only_fills_gaps_before_today_and_writes_report(self):
         sync.prepare(self.person)
         (self.person / "api_key.txt").write_text("key\n")
