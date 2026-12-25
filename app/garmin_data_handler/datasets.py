@@ -25,6 +25,12 @@ def _calendar_date(item: dict, requested: str) -> str:
     return str(item.get("calendarDate") or requested)
 
 
+def _sleep_date(item: dict, _: str) -> str:
+    """A day without a night's sleep has no calendarDate of its own, but can still hold naps."""
+    parts = [item, item.get("sleepNeed") or {}, *(item.get("dailyNapDTOS") or [])]
+    return next((str(p["calendarDate"]) for p in parts if p.get("calendarDate")), "")
+
+
 @dataclass(frozen=True)
 class Dataset:
     name: str
@@ -58,7 +64,7 @@ DATASETS: list[Dataset] = [
     Dataset("hydration_daily", "/usersummary-service/stats/hydration/daily/{start}/{end}", "range",
             "UserDailyHydrationDTO", 31),
     Dataset("sleep_daily", "/sleep-service/sleep/dailySleepSummariesByDate", "range",
-            "DailySleepDTO", 31, {"startDate": "{start}", "endDate": "{end}"}),
+            "DailySleepDTO", 31, {"startDate": "{start}", "endDate": "{end}"}, key=_sleep_date),
     Dataset("body_battery_daily", "/wellness-service/wellness/bodyBattery/reports/daily", "range",
             "BodyBatteryDailyReportDTO", 31, {"startDate": "{start}", "endDate": "{end}"},
             key=lambda item, d: str(item.get("date") or d)),

@@ -124,6 +124,26 @@ class SyncPersonTest(unittest.TestCase):
         report = sync.write_missing_report(self.tmp, [res]).read_text()
         self.assertIn("hrv_detail: 2 missing days, 2 retrieved, 0 still missing", report)
 
+    def test_day_with_only_a_nap_is_saved_under_its_own_date(self):
+        sync.prepare(self.person)
+        (self.person / "api_key.txt").write_text("key\n")
+        (self.person / "datasets.txt").write_text("sleep_daily\n")
+        (self.person / "start_date.txt").write_text("2026-01-10\n")
+        nights = [{"calendarDate": "2026-01-10", "sleepTimeSeconds": 28800},
+                  {"napTimeSeconds": 1200, "sleepNeed": {"calendarDate": "2026-01-11"},
+                   "nextSleepNeed": {"calendarDate": "2026-01-12"}},
+                  {"napTimeSeconds": 600, "dailyNapDTOS": [{"calendarDate": "2026-01-12"}]},
+                  {"deviceRemCapable": True}]
+        fake = FakeApi(None, None)
+        fake.get = lambda path, params=None: nights
+        res = sync.sync_person(self.person, today=D("2026-01-13"), api_factory=lambda *a: fake)
+        self.assertEqual((res.failed, res.rows), (0, 3))
+        conn = sqlite3.connect(self.person / "garmin.sqlite")
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute("SELECT _key, sleepTimeSeconds, napTimeSeconds FROM sleep_daily ORDER BY 1").fetchall(),
+                         [("2026-01-10", 28800, None), ("2026-01-11", None, 1200), ("2026-01-12", None, 600)])
+        self.assertIn("item without a date", (self.person / "sync.log").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -189,9 +189,15 @@ def fetch_chunk(api: Api, conn, ds: Dataset, start: date, end: date, today: date
               "date": start.isoformat(), "today": today.isoformat()}
     resp = api.get(ds.path.format(**values), {k: v.format(**values) for k, v in ds.params.items()})
     items = ds.rows(resp)
+    saved = 0
     for item in items:
-        db.upsert(conn, ds, ds.key(item, start.isoformat()), item)
-    return len(items)
+        key = ds.key(item, start.isoformat())
+        if not key:
+            log.warning("SKIP %s %s..%s: item without a date", ds.name, start, end)
+            continue
+        db.upsert(conn, ds, key, item)
+        saved += 1
+    return saved
 
 
 def fetch_activities(api: Api, conn, ds: Dataset, start: date, end: date, refresh: bool) -> int:
