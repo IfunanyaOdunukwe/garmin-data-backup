@@ -3,10 +3,11 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from unittest import mock
 
 from garmin_personal_api import HttpError
 
-from garmin_data_handler import sync
+from garmin_data_handler import db, sync
 
 D = date.fromisoformat
 
@@ -25,12 +26,42 @@ class PlanTest(unittest.TestCase):
                                   (D("2026-01-09"), D("2026-01-10"))])
 
 
+class SettledDaysTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = db.connect(Path(tempfile.mkdtemp()) / "test.sqlite")
+        self.addCleanup(self.conn.close)
+
+    def settled(self, start, end, finished, data_until):
+        self.conn.execute("DELETE FROM sync_log")
+        db.log(self.conn, "run", "sleep_daily", start, end, "ok", rows=1, data_until=data_until)
+        self.conn.execute("UPDATE sync_log SET finished_at = ?", (finished + "T10:00:00+00:00",))
+        return db.settled_days(self.conn, "sleep_daily", sync.REFETCH_DAYS - 1, sync.MAX_LATE_DAYS)
+
+    def test_day_saved_before_backup_stopped_is_not_settled(self):
+        self.assertEqual(self.settled("2026-01-10", "2026-01-10", "2026-01-10", "2026-01-10"), set())
+
+    def test_day_settles_when_it_leaves_the_refetch_window(self):
+        self.assertEqual(self.settled("2026-01-10", "2026-01-11", "2026-01-16", "2026-01-16"), {D("2026-01-10")})
+
+    def test_days_wait_for_a_late_watch_sync(self):
+        # last sync on 01-05: that day may be half complete, later ones only look empty
+        self.assertEqual(self.settled("2026-01-04", "2026-01-10", "2026-01-20", "2026-01-05"), {D("2026-01-04")})
+
+    def test_unused_watch_stops_waiting_after_max_late_days(self):
+        self.assertEqual(self.settled("2026-01-10", "2026-01-12", "2026-02-10", "2026-01-05"),
+                         {D("2026-01-10"), D("2026-01-11")})
+
+    def test_old_log_rows_without_data_until_stay_settled(self):
+        self.assertEqual(self.settled("2026-01-10", "2026-01-10", "2026-01-20", None), {D("2026-01-10")})
+
+
 class FakeApi:
     """Answers every endpoint with one small item; fails steps once."""
 
     def __init__(self, person_dir, api_key):
         self.calls = []
         self.fail_steps = True
+        self.last_watch_sync = ""  # daily summaries up to this date have watch data
 
     def get(self, path, params=None):
         self.calls.append(path)
@@ -49,7 +80,8 @@ class FakeApi:
                 return {"data": []}
             if p["startDate"] != p["endDate"]:
                 raise HttpError(status_code=500, method="GET", url=path, response_text="")
-            return {"data": [{"calendarDate": p["startDate"]}]}
+            return {"data": [{"calendarDate": p["startDate"],
+                              "includesWellnessData": p["startDate"] <= self.last_watch_sync}]}
         if "/hrv-service/hrv/2" in path:
             return {"hrvSummary": {"weeklyAvg": 50}, "hrvReadings": [{"hrvValue": 40}]}
         return None
@@ -103,6 +135,34 @@ class SyncPersonTest(unittest.TestCase):
         steps = [c for c in fake.calls if "steps/daily" in c]
         self.assertEqual(steps, ["/usersummary-service/stats/steps/daily/2026-01-01/2026-01-20"])
         self.assertIn("FAIL steps_daily", (self.person / "sync.log").read_text())
+
+    def test_two_week_gap_is_downloaded_again_until_the_watch_has_synced(self):
+        sync.prepare(self.person)
+        (self.person / "api_key.txt").write_text("key\n")
+        (self.person / "datasets.txt").write_text("daily_summary\nhrv_detail\n")
+        (self.person / "start_date.txt").write_text("2026-01-01\n")
+        fake = FakeApi(None, None)
+
+        def hrv_days(today, last_watch_sync):
+            fake.calls.clear()
+            fake.last_watch_sync = last_watch_sync
+            with mock.patch.object(db, "_now", return_value=f"{today}T10:00:00+00:00"):
+                res = sync.sync_person(self.person, today=D(today), api_factory=lambda *a: fake)
+            self.assertEqual((res.status, res.failed), ("ok", 0))
+            return [c.rsplit("/", 1)[1] for c in fake.calls if c.startswith("/hrv-service/hrv/2")]
+
+        def days(first, last):
+            return [(D(first) + timedelta(days=i)).isoformat() for i in range((D(last) - D(first)).days + 1)]
+
+        self.assertEqual(hrv_days("2026-01-10", "2026-01-10"), days("2026-01-01", "2026-01-10"))
+        # Backup off for two weeks, and the watch has not synced either: 01-05..01-10 were downloaded too early.
+        self.assertEqual(hrv_days("2026-01-24", "2026-01-10"), days("2026-01-05", "2026-01-24"))
+        # The watch syncs: everything from its previous last day on is downloaded again.
+        self.assertEqual(hrv_days("2026-01-25", "2026-01-25"), days("2026-01-10", "2026-01-25"))
+        # That run started without knowing about the sync, so the next one checks once more.
+        self.assertEqual(hrv_days("2026-01-26", "2026-01-26"), days("2026-01-10", "2026-01-26"))
+        # Back to normal: only the refetch window.
+        self.assertEqual(hrv_days("2026-01-27", "2026-01-27"), days("2026-01-21", "2026-01-27"))
 
     def test_missing_only_fills_gaps_before_today_and_writes_report(self):
         sync.prepare(self.person)

@@ -69,7 +69,8 @@ def connect(db_file: Path) -> sqlite3.Connection:
             status TEXT NOT NULL,          -- ok | failed
             rows INTEGER,
             error TEXT,
-            finished_at TEXT NOT NULL
+            finished_at TEXT NOT NULL,
+            data_until TEXT                -- last day with watch data when the run started
         );
         CREATE INDEX IF NOT EXISTS sync_log_dataset ON sync_log(dataset, status);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -85,6 +86,8 @@ def connect(db_file: Path) -> sqlite3.Connection:
             description TEXT
         );
     """)
+    if "data_until" not in {r[1] for r in conn.execute("PRAGMA table_info(sync_log)")}:
+        conn.execute("ALTER TABLE sync_log ADD COLUMN data_until TEXT")
     for ds in [*DATASETS, ACTIVITY_DETAIL, ACTIVITY_WORKOUTS]:
         _ensure_table(conn, ds)
     _write_catalog(conn)
@@ -105,7 +108,7 @@ def _ensure_table(conn: sqlite3.Connection, ds: Dataset) -> None:
 def _write_catalog(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM _catalog")
     rows = [
-        ("sync_log", None, None, "One row per download attempt. Dates covered by status=ok rows are not downloaded again (except the last 7 days)."),
+        ("sync_log", None, None, "One row per download attempt. Dates covered by status=ok rows are not downloaded again once they are settled (see db.settled_days)."),
         ("meta", None, None, "Backup settings, e.g. origin_date = first day of the backup."),
         ("activity_file", None, None, "Original activity file as ZIP bytes, key = activityId. Join activities._key."),
         ("activity_workouts", None, None, "Workouts of one activity, key = activityId; raw_json is the Garmin array."),
@@ -147,18 +150,37 @@ def save_file(conn: sqlite3.Connection, activity_id: str, data: bytes | None) ->
 
 
 def log(conn: sqlite3.Connection, run_id: str, dataset: str, start: str | None, end: str | None,
-        status: str, rows: int | None = None, error: str | None = None) -> None:
-    conn.execute("INSERT INTO sync_log (run_id, dataset, start_date, end_date, status, rows, error, finished_at)"
-                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (run_id, dataset, start, end, status, rows, error, _now()))
+        status: str, rows: int | None = None, error: str | None = None,
+        data_until: str | None = None) -> None:
+    conn.execute("INSERT INTO sync_log (run_id, dataset, start_date, end_date, status, rows, error, finished_at,"
+                 " data_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (run_id, dataset, start, end, status, rows, error, _now(), data_until))
 
 
-def covered_days(conn: sqlite3.Connection, dataset: str) -> set[date]:
-    """Every day already downloaded with status ok for this data set."""
+def last_data_day(conn: sqlite3.Connection) -> str | None:
+    """Last day with watch data in daily_summary, or None when that data set is empty."""
+    return conn.execute('SELECT max(_key) FROM daily_summary WHERE "includesWellnessData" = 1').fetchone()[0]
+
+
+def settled_days(conn: sqlite3.Connection, dataset: str, settle_days: int, max_late_days: int) -> set[date]:
+    """Days of this data set that need no further download.
+
+    A successful download settles a day when both are true:
+    - it ran at least ``settle_days`` after that day, so Garmin had finished it
+    - the watch had already synced a later day. Otherwise the day may only look empty or
+      complete. After ``max_late_days`` it settles anyway, so an unused watch does not
+      cause ever more requests. Unknown (NULL data_until) counts as synced.
+    """
     days: set[date] = set()
-    for start, end in conn.execute(
-            "SELECT start_date, end_date FROM sync_log WHERE dataset = ? AND status = 'ok' "
-            "AND start_date IS NOT NULL", (dataset,)):
-        d, last = date.fromisoformat(start), date.fromisoformat(end)
+    for start, end, finished_at, data_until in conn.execute(
+            "SELECT start_date, end_date, finished_at, data_until FROM sync_log "
+            "WHERE dataset = ? AND status = 'ok' AND start_date IS NOT NULL", (dataset,)):
+        finished = date.fromisoformat(finished_at[:10])
+        last = min(date.fromisoformat(end), finished - timedelta(days=settle_days))
+        if data_until is not None:
+            synced = date.fromisoformat(data_until) - timedelta(days=1)
+            last = min(last, max(synced, finished - timedelta(days=max_late_days)))
+        d = date.fromisoformat(start)
         while d <= last:
             days.add(d)
             d += timedelta(days=1)

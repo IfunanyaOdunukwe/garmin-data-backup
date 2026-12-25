@@ -2,7 +2,9 @@
 
 Backs up all Garmin Connect Personal API data to one SQLite file per person.
 The first run downloads the full history. Later runs download only new days,
-plus the last 7 days again (Garmin finalizes sleep and HRV later).
+plus the last 7 days again (Garmin finalizes sleep and HRV later). If the backup did
+not run, or the watch did not sync, for longer than that, the affected days are
+downloaded again too (for late watch syncs: up to 30 days back).
 
 ## Use
 
@@ -59,7 +61,7 @@ Needs `uv`. Stopping a run (Ctrl+C) is safe: the next run continues.
 - `raw_json` holds every item exactly as Garmin returned it.
 - `_catalog` describes every table and column. Read it first.
 - `sync_log` records every download. Dates with `status = 'ok'` are not
-  downloaded again; failed ranges are retried on the next run.
+  downloaded again once they are settled; failed ranges are retried on the next run.
 - `activity_file.zip` holds the original activity file (FIT/GPX/TCX in a ZIP).
 
 ```sql

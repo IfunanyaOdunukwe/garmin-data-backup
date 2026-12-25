@@ -24,6 +24,7 @@ START_DATE_FILE = "start_date.txt"
 TOKEN_FILE = "token.json"
 
 REFETCH_DAYS = 7  # Garmin finalizes recent days later (sleep, HRV), so these are always downloaded again
+MAX_LATE_DAYS = 30  # how long to keep asking for days the watch has not synced yet
 PAGE_SIZE = 100
 EARLIEST = date(2000, 1, 1)
 
@@ -255,8 +256,12 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
             log.info("Origin date detected: %s", origin)
         res.origin = origin.isoformat()
         window_start = today - timedelta(days=REFETCH_DAYS - 1)
+        datasets = read_datasets(person_dir / DATASETS_FILE)
+        # Read once, before any download: days that arrive in this run are checked again in the next one.
+        # With daily_summary turned off its last day is outdated, so the watch sync is unknown.
+        data_until = db.last_data_day(conn) if BY_NAME["daily_summary"] in datasets else None
 
-        for ds in read_datasets(person_dir / DATASETS_FILE):
+        for ds in datasets:
             gaps: set[date] = set()
             if missing_only:
                 last = today - timedelta(days=1)
@@ -270,7 +275,9 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
             elif ds.kind == "once":
                 chunks = [(today, today)]
             else:
-                chunks = plan(origin, today, set() if full else db.covered_days(conn, ds.name), ds.max_days)
+                # The refetch window includes today, so a day's last download in it is REFETCH_DAYS - 1 days later.
+                settled = set() if full else db.settled_days(conn, ds.name, REFETCH_DAYS - 1, MAX_LATE_DAYS)
+                chunks = plan(origin, today, settled, ds.max_days)
             while chunks:
                 start, end = chunks.pop(0)
                 try:
@@ -288,13 +295,15 @@ def sync_person(person_dir: Path, today: date | None = None, api_factory=Api,
                         chunks[:0] = [(start, mid), (mid + timedelta(days=1), end)]
                         log.warning("SPLIT %s %s..%s after HTTP %s", ds.name, start, end, e.status_code)
                         continue
-                    db.log(conn, run_id, ds.name, start.isoformat(), end.isoformat(), "failed", error=str(e)[:2000])
+                    db.log(conn, run_id, ds.name, start.isoformat(), end.isoformat(), "failed", error=str(e)[:2000],
+                           data_until=data_until)
                     conn.commit()
                     res.failed += 1
                     res.failures.append(f"{ds.name} {start}..{end}: {str(e)[:200]}")
                     log.warning("FAIL %s %s..%s: %s", ds.name, start, end, e)
                     continue
-                db.log(conn, run_id, ds.name, start.isoformat(), end.isoformat(), "ok", rows=n)
+                db.log(conn, run_id, ds.name, start.isoformat(), end.isoformat(), "ok", rows=n,
+                       data_until=data_until)
                 conn.commit()
                 res.ok += 1
                 res.rows += n
