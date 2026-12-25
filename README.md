@@ -42,6 +42,19 @@ uv run python -m garmin_data_handler --person-root /data/people sync anna
 
 Needs `uv`. Stopping a run (Ctrl+C) is safe: the next run continues.
 
+A run also stops by itself when Garmin is down, limits the number of requests or refuses the
+key. The summary and `sync.log` say why, the exit code is 1, and the next run continues.
+Only one sync per person runs at a time; a second one is skipped.
+
+### Every day with cron
+
+```cron
+PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin
+17 9 * * * /home/<user>/garmin-data-backup/run >/dev/null 2>&1
+```
+
+The `PATH` line is needed because cron does not look in `~/.local/bin`, where `uv` usually is.
+
 ## Files per person (`person/<name>/`, never committed)
 
 | File | What |
@@ -52,6 +65,10 @@ Needs `uv`. Stopping a run (Ctrl+C) is safe: the next run continues.
 | `garmin.sqlite` | The data |
 | `sync.log` | Human-readable log of every download: OK with rows, or FAIL with reason |
 | `token.json` | Cached bearer token |
+| `sync.lock` | Prevents two syncs at once; always empty |
+
+New databases, logs and person folders made with `new` or `./run` are readable by their owner only.
+For a folder from an older version: `chmod 700 person/<name>`.
 
 ## Database
 
@@ -62,7 +79,8 @@ Needs `uv`. Stopping a run (Ctrl+C) is safe: the next run continues.
 - `_catalog` describes every table and column. Read it first.
 - `sync_log` records every download. Dates with `status = 'ok'` are not
   downloaded again once they are settled; failed ranges are retried on the next run.
-- `activity_file.zip` holds the original activity file (FIT/GPX/TCX in a ZIP).
+- `activity_file.zip` holds the original activity file (FIT/GPX/TCX in a ZIP). Missing files and
+  details are tried again for 7 days after the activity was last listed; `sync <name> --full` tries all.
 
 ```sql
 SELECT table_name, column_name, description FROM _catalog WHERE table_name = 'sleep_daily';
